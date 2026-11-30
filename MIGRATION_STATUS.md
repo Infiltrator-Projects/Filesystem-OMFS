@@ -21,5 +21,4 @@ The oracle uses the pinned original formatter and library, with test-only
 build and bitmap-buffer compatibility corrections. The BOOT signed OVMF
 qualification has been added but is not yet verified. Mirror recovery,
 bitmapless ReplayTV, global
-allocation reconciliation, format, mutation, defragmentation and
-release remain unqualified. These operations are not advertised.
+allocation reconciliation, format, mutation, defragmentation remain unqualified. [Published v0.1.1](https://github.com/Infiltrator-Projects/Filesystem-OMFS/releases/tag/v0.1.1) contains the amd64 DEB and native RUN; further capability qualification remains separate. These operations are not advertised.
