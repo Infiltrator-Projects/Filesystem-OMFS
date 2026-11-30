@@ -1,5 +1,7 @@
 # Filesystem-OMFS
 
+[v0.1.1 runtime release](https://github.com/Infiltrator-Projects/Filesystem-OMFS/releases/tag/v0.1.1) is published with the amd64 DEB and native RUN. Published release scope is distinct from subsequent main-branch changes and further qualification.
+
 ## 1. Purpose and format scope
 
 Optimised MPEG File System (OMFS). This repository is the designated independent implementation home for InfiltratorOS. **Independent native read-only Common V2 development provider.**
