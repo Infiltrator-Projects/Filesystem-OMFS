@@ -22,6 +22,9 @@ typedef struct {
     char label[MAX_NAME+1];
     uint8_t *bits;
     uintptr_t token;
+    struct MovePlan *plan;
+    uint64_t pending;
+    unsigned choice, fault, mirror;
 } Volume;
 typedef struct {uint64_t block,parent,sibling,size;uint32_t type,n;char name[MAX_NAME+1];} Node;
 typedef struct {uint64_t block,count;} Run;
@@ -68,7 +71,7 @@ static uint16_t crc16(const uint8_t *p,uint32_t n)
 static int record(const Volume *v,uint64_t b,uint8_t kind,uint8_t *raw)
 {
     if(!b||!allocated(v,b,v->mirrors))return IFS_FS_CORRUPT;
-    int rc=read_bytes(v,b*v->block,raw,v->sys);if(rc)return rc;
+    int rc=read_bytes(v,(b+(kind=='e'?v->mirror:0u))*v->block,raw,v->sys);if(rc)return rc;
     uint32_t body=be32(raw+8);uint8_t x=0;
     for(unsigned i=0;i<19;++i)x^=raw[i];
     if(be64(raw)!=b||body>v->sys-HEADER||raw[16]!=1||raw[17]!=kind||
@@ -174,10 +177,14 @@ static int load_bitmap(Volume *v)
     for(uint64_t i=0;i<v->blocks;++i)free+=!(v->bits[i/8]&(1u<<(i%8)));
     v->free_blocks=free;return IFS_FS_OK;
 }
+static int writable_profile(Volume *v);
+static int exclusive(const IfsFsHostRuntimeV2 *h);
 static void dispose(Volume *v)
-{if(v->bits)v->host.release(v->host.context,v->bits);zero(v,sizeof(*v));}
-static Volume *mounted(void *p)
+{if(v->plan)v->host.release(v->host.context,v->plan);if(v->bits)v->host.release(v->host.context,v->bits);zero(v,sizeof(*v));}
+static Volume *lookup(void *p)
 {if(p)for(unsigned i=0;i<SLOTS;++i)if(slots[i].token==(uintptr_t)p)return &slots[i];return NULL;}
+static Volume *mounted(void *p)
+{Volume *v=lookup(p);return v&&(v->pending||v->fault)?NULL:v;}
 static void info(const Volume *v,IfsFsVolumeInfoV2 *o)
 {*o=(IfsFsVolumeInfoV2){.structure_bytes=sizeof(*o),.variant=1,.max_name_bytes=MAX_NAME,
   .block_bytes=v->block,.total_bytes=v->blocks*v->block,.free_bytes=v->free_blocks*v->block};}
@@ -188,16 +195,19 @@ static int mount_impl(const IfsFsHostRuntimeV2 *h,void **out,IfsFsVolumeInfoV2 *
     if(!out||!o||o->structure_bytes<sizeof(*o))return IFS_FS_INVALID;
     *out=NULL;
     if(!ifs_fs_host_v2_valid(h))return IFS_FS_INVALID;
-    if(!(h->capabilities&IFS_FS_HOST_READ_ONLY))return IFS_FS_ACCESS;
+    int write=!(h->capabilities&IFS_FS_HOST_READ_ONLY);
+    if(write&&!exclusive(h))return IFS_FS_ACCESS;
+    for(unsigned j=0;j<SLOTS;j++)if(slots[j].token&&(write||exclusive(&slots[j].host)))return IFS_FS_BUSY;
     unsigned i=0;while(i<SLOTS&&slots[i].token)++i;
     if(i==SLOTS||generation==UINTPTR_MAX)return IFS_FS_BUSY;
     Volume *v=&slots[i];int rc=open_volume(h,v);
     if(!rc)rc=load_bitmap(v);
+    if(!rc&&write)rc=writable_profile(v);
     if(rc){dispose(v);return rc;}
     v->token=++generation;*out=(void *)v->token;info(v,o);return IFS_FS_OK;
 }
 static int unmount_impl(void *p)
-{Volume *v=mounted(p);if(!v)return IFS_FS_INVALID;dispose(v);return IFS_FS_OK;}
+{Volume *v=lookup(p);if(!v)return IFS_FS_INVALID;int rc=v->fault?IFS_FS_IO_ERROR:IFS_FS_OK;dispose(v);return rc;}
 /* Directory bucket traversal. The parent pointer binds every member to
  * this directory; bounded Brent cycle detection prevents infinite chains.
  * A name lookup scans all buckets, avoiding the historical prefix match
@@ -371,11 +381,11 @@ static const IfsFsAllocationOpsV2 allocation_ops = {
 };
 #include "offline.h"
 static const IfsFsCoreOpsV2 core={
- .header={2,sizeof(core),IFS_FS_GROUP_CORE,0,IFS_FS_CORE_PROBE|IFS_FS_CORE_MOUNT|IFS_FS_CORE_STAT|IFS_FS_CORE_LIST|IFS_FS_CORE_READ},
- .probe=probe,.mount=mount,.unmount=unmount,.stat=stat_path,.directory_entry=list_path,.read=read_path};
+ .header={2,sizeof(core),IFS_FS_GROUP_CORE,0,IFS_FS_CORE_PROBE|IFS_FS_CORE_MOUNT|IFS_FS_CORE_STAT|IFS_FS_CORE_LIST|IFS_FS_CORE_READ|IFS_FS_CORE_CREATE|IFS_FS_CORE_WRITE},
+ .probe=probe,.mount=mount,.unmount=unmount,.stat=stat_path,.directory_entry=list_path,.read=read_path,.create=create_file,.write=write_file};
 static const IfsFsVolumeOpsV2 volume={
- .header={2,sizeof(volume),IFS_FS_GROUP_VOLUME,0,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET|IFS_FS_VOLUME_FORMAT},
- .query=query,.label=label,.format=format};
+ .header={2,sizeof(volume),IFS_FS_GROUP_VOLUME,0,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET|IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_CHECK|IFS_FS_VOLUME_SYNC},
+ .query=query,.label=label,.format=format,.check=volume_check,.sync=volume_sync};
 static const IfsFsGroupHeaderV2 *group(uint32_t id,uint32_t lo,uint32_t hi)
 {if(lo>2||hi<2)return NULL;if(id==IFS_FS_GROUP_CORE)return &core.header;if(id==IFS_FS_GROUP_ALLOCATION)return &allocation_ops.header;
  if(id==IFS_FS_GROUP_VOLUME)return &volume.header;
