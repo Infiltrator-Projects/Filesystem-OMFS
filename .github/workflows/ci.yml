@@ -39,13 +39,12 @@ jobs:
           path: .oracle
           persist-credentials: false
       - run: |
-          make carrier
+          make all
           bash tests/make-oracle-media.sh .oracle "$RUNNER_TEMP/omfs-media"
           cc -std=c11 -Wall -Wextra -Werror -ILibraries/include tests/read_oracle.c -ldl -o /tmp/read-oracle
           cd "$RUNNER_TEMP/omfs-media"
           sha256sum media.img > before
-          /tmp/read-oracle "$GITHUB_WORKSPACE/build/carrier/OMFS.so" media.img proof.bin
-          /tmp/read-oracle "$GITHUB_WORKSPACE/build/firmware/OMFS.so" media.img proof.bin
+          /tmp/read-oracle "$GITHUB_WORKSPACE/build/OMFS.so" media.img proof.bin
           sha256sum -c before
 
   publish:
