@@ -17,7 +17,7 @@
 
 ## 1. Purpose and format scope
 
-Optimised MPEG File System (OMFS). This repository is the designated independent implementation home for InfiltratorOS. **Independent native read-only Common V2 development provider.**
+Optimised MPEG File System (OMFS). This repository is the designated independent implementation home for InfiltratorOS. **Independent native Common V2 development provider.**
 
 ## 2. On-disk architecture and invariants
 
@@ -25,7 +25,9 @@ Superblock, object records, allocation bitmap, namespace, extent chains and chec
 
 ## 3. Common V2 implementation and capabilities
 
-The native engine in [omfs.c](native/filesystems/omfs/omfs.c) validates bitmap-backed geometry, metadata CRC/XOR, nested directories, extent chains and continuation tables. Its descriptor exports CORE probe, mount/unmount, stat, list and read; VOLUME query and label read; and ALLOCATION map from the validated bitmap. Hosted and freestanding profiles share the native engine and use bounded partition-relative host I/O. No format, mutation, repair or defragmentation operation is advertised.
+The native engine in [omfs.c](native/filesystems/omfs/omfs.c) validates bitmap-backed geometry, metadata CRC/XOR, nested directories, extent chains and continuation tables. The same shared object supports file reads, allocation and extent maps, and native offline updates. The [offline editor](native/filesystems/omfs/offline.h) supports 4 KiB data blocks, 2 KiB mirrored inodes, cluster size one and a single root directory. It formats 8 MiB through 64 GiB, creates and writes regular files and relocates them with either ordinary or 10% growth placement. The editor requires exclusive durable access. Nested directories, continuation tables and other allocation geometries remain read-only.
+
+The editor accepts at most 4096 root files, printable ASCII names of 1 to 255 bytes and 97 inline runs per file. A write needs spare blocks for every changed data block. Explicit recovery compares two independently validated directory trees against the on-disk bitmap. A single mismatched record can be reconciled only when exactly one tree accounts for all allocated blocks. An ambiguous or torn state fails closed. Original appliance round trips remain unverified.
 
 ## 4. Integrity, mutation, allocation and recovery
 

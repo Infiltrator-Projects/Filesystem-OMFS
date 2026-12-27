@@ -21,8 +21,12 @@ endif
 build/test_omfs: tests/test_omfs.c Libraries/tests/filesystem_allocation_pages.h Makefile
 	mkdir -p build
 	$(CC) $(BASE) $(CFLAGS) -o $@ $< -ldl
-check: all build/test_omfs
+build/test_updates: tests/test_updates.c Makefile
+	mkdir -p build
+	$(CC) $(BASE) $(CFLAGS) -o $@ $< -ldl
+check: all build/test_omfs build/test_updates
 	build/test_omfs ./build/OMFS.so
+	build/test_updates ./build/OMFS.so
 clean:
 	rm -rf build
 

@@ -66,8 +66,8 @@ static uint16_t crc16(const uint8_t *p,uint32_t n)
         crc=(uint16_t)((crc<<1)^((crc&0x8000u)?0x1021u:0u));}
     return crc;
 }
-/* Verify the exact record used for parsing. This initial profile reads
- * the primary copy only; a damaged primary is never silently repaired. */
+/* Parse a verified record. An interrupted mirrored publication requires
+ * explicit exclusive recovery, never an automatic change on a read. */
 static int record(const Volume *v,uint64_t b,uint8_t kind,uint8_t *raw)
 {
     if(!b||!allocated(v,b,v->mirrors))return IFS_FS_CORRUPT;
@@ -96,6 +96,13 @@ static int record(const Volume *v,uint64_t b,uint8_t kind,uint8_t *raw)
     }else if(body!=v->sys-HEADER)return IFS_FS_CORRUPT;
     if(x!=raw[19]||crc16(raw+HEADER,body)!=be16(raw+12))
         return IFS_FS_CORRUPT;
+    if(v->bits&&(v->host.capabilities&IFS_FS_HOST_READ_ONLY)&&kind=='e'&&
+       v->mirrors==2&&v->block==4096&&v->sys==2048&&v->root==3&&v->bitmap==5){
+        uint8_t second[2048];
+        rc=read_bytes(v,(b+1)*v->block,second,sizeof(second));
+        if(rc)return rc;
+        if(!same((const char *)raw,(const char *)second,sizeof(second)))return IFS_FS_CORRUPT;
+    }
     return IFS_FS_OK;
 }
 static int reserved(const Volume *v,uint64_t b,uint64_t n)
