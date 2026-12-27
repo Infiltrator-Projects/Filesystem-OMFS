@@ -12,7 +12,7 @@ BASE = -std=c11 -Wall -Wextra -Werror -I$(COMMON_INCLUDE)
 SRC = native/filesystems/omfs/omfs.c
 .PHONY: all check clean
 all: build/OMFS.so
-build/OMFS.so: $(SRC) $(COMMON_INCLUDE)/infiltratr/filesystem_block_map_v2.h Makefile $(BYTE_OBJECT)
+build/OMFS.so: $(SRC) native/filesystems/omfs/offline.h $(COMMON_INCLUDE)/infiltratr/filesystem_block_map_v2.h Makefile $(BYTE_OBJECT)
 	mkdir -p build
 	$(CC) $(BASE) $(CFLAGS) -fPIC -fvisibility=hidden -shared $(MODULE_FLAGS) -o $@ $< $(BYTE_OBJECT)
 ifeq ($(findstring -fsanitize=,$(CFLAGS)),)

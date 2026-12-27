@@ -67,7 +67,9 @@ int main(int argc,char **argv)
     assert(entry);const IfsFsModuleApiV2 *api=entry();assert(ifs_fs_api_v2_valid(api,"omfs"));
     const IfsFsCoreOpsV2 *core=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_CORE);
     const IfsFsVolumeOpsV2 *vol=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_VOLUME);
-    assert(core&&vol&&!core->write&&!vol->format);
+    assert(core&&vol&&vol->format);
+    const IfsFsDefragOpsV2 *defrag=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
+    assert(defrag&&defrag->map);
     fixture();memcpy(original,disk,sizeof disk);
     IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof(h),.capabilities=IFS_FS_HOST_READ_ONLY,
       .volume_bytes=sizeof disk,.maximum_transfer_bytes=4096,.read_at=rd,.allocate=alloc,.release=drop};
@@ -87,6 +89,11 @@ int main(int argc,char **argv)
         assert(core->stat(v,"/dir/proof",&e)==IFS_FS_NOT_FOUND);
         assert(core->directory_entry(v,"/dir",0,&e)==0&&!strcmp(name,"proof.bin"));
         unsigned char data[B+37];assert(core->read(v,"/dir/proof.bin",0,data,sizeof data)==0);
+        IfsFsExtentV2 run;uint32_t nr=0;
+        assert(defrag->map(v,"/dir/proof.bin",0,&run,1,&nr)==0&&nr==1&&run.length==B&&run.physical_offset==10*B);
+        assert(defrag->map(v,"/dir/proof.bin",1,&run,1,&nr)==0&&nr==1&&run.length==37&&run.physical_offset==20*B);
+        assert(defrag->map(v,"/dir/proof.bin",2,&run,1,&nr)==IFS_FS_END&&!nr);
+        assert(vol->format(&h,1,"refuse",0)==IFS_FS_ACCESS);
         assert(!memcmp(data,blk(10),B)&&!memcmp(data+B,blk(20),37));
         assert(core->read(v,"/dir/proof.bin",B-13,data,50)==0&&!memcmp(data,blk(10)+B-13,13)&&!memcmp(data+13,blk(20),37));
         assert(core->read(v,"/dir/proof.bin",B+37,data,1)==IFS_FS_INVALID);
