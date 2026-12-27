@@ -451,5 +451,130 @@ static int write_impl(void *handle,const char *path,uint64_t at,const void *src,
 }
 WRAP(write_file,(void *h,const char *path,uint64_t at,const void *data,uint32_t n),write_impl(h,path,at,data,n))
 
+typedef struct {uint64_t id,size,dest,gap;unsigned move;} Move;
+typedef struct MovePlan {uintptr_t token;unsigned count,done;Move item[];} MovePlan;
+static int gap_free(const Volume *v,const uint8_t *map,uint64_t at,uint64_t n)
+{
+    if(at>v->blocks||n>v->blocks-at)return 0;
+    for(uint64_t b=at;b<at+n;b++)if(isset(map,b))return 0;
+    return 1;
+}
+static int schedule(Volume *v,MovePlan *plan,uint8_t *busy,Map *m,unsigned policy,const char *path)
+{
+    uint8_t raw[OSYS];
+    for(unsigned i=0;i<plan->count;i++){
+        Node f;int rc;
+        if(path[1])rc=resolve(v,path,&f);
+        else {
+            Node dir;
+            rc=inode(v,OD,&dir,raw);
+            if(!rc)rc=child(v,&dir,NULL,0,i,&f);
+        }
+        if(rc)return rc;
+        if(f.type!=IFS_FS_ENTRY_FILE)return IFS_FS_INVALID;
+        unsigned j=i;
+        while(j&&plan->item[j-1].size<f.size){plan->item[j]=plan->item[j-1];j--;}
+        plan->item[j]=(Move){.id=f.block,.size=f.size};
+    }
+    for(unsigned i=0;i<plan->count;i++){
+        Move *e=&plan->item[i];
+        if(!e->size)continue;
+        Node f;int rc=inode(v,e->id,&f,raw);
+        if(rc||(rc=build_map(v,&f,m)))return rc;
+        uint64_t blocks=(e->size+OB-1)/OB;
+        e->gap=policy?(blocks+9)/10:0;
+        if(m->runs==1&&gap_free(v,busy,m->data[0].block+blocks,e->gap))
+            e->dest=m->data[0].block;
+        else {
+            e->dest=space(v,busy,blocks+e->gap);
+            if(e->dest==NONE)return IFS_FS_NO_SPACE;
+            e->move=1;
+            for(unsigned j=0;j<m->runs;j++)
+                for(uint64_t b=0;b<m->data[j].count;b++)setbit(busy,m->data[j].block+b,0);
+        }
+        for(uint64_t b=0;b<blocks+e->gap;b++)setbit(busy,e->dest+b,1);
+    }
+    return IFS_FS_OK;
+}
+static int plan_impl(void *h,const char *path,uint32_t policy,void **out)
+{
+    if(!out)return IFS_FS_INVALID;
+    *out=NULL;
+    if(!path||*path!='/'||(policy&&policy!=10))return IFS_FS_INVALID;
+    Volume *v=mounted(h);int rc=writer(v);
+    if(rc)return rc;
+    unsigned count;
+    if((rc=clean(v,&count)))return rc;
+    if(path[1])count=1;
+    if(generation==UINTPTR_MAX)return IFS_FS_BUSY;
+    MovePlan *plan=v->host.allocate(v->host.context,sizeof(*plan)+sizeof(Move)*count);
+    uint8_t *busy=copy_map(v);
+    Map *m=v->host.allocate(v->host.context,sizeof(*m));
+    if(!plan||!busy||!m)rc=IFS_FS_NO_MEMORY;
+    else{
+        plan->count=count;plan->done=0;
+        rc=schedule(v,plan,busy,m,policy,path);
+    }
+    drop(v,busy);drop(v,m);
+    if(rc)drop(v,plan);
+    else{plan->token=++generation;v->plan=plan;*out=(void *)plan->token;}
+    return rc;
+}
+WRAP(plan_moves,(void *h,const char *s,uint32_t policy,void **p),plan_impl(h,s,policy,p))
+static int verify_impl(void *handle,void *token)
+{
+    Volume *v=mounted(handle);
+    if(!v||!v->plan||v->plan->token!=(uintptr_t)token)return IFS_FS_INVALID;
+    MovePlan *plan=v->plan;
+    if(plan->done!=1)return IFS_FS_BUSY;
+    unsigned count;
+    int rc=clean(v,&count);
+    if(rc)return rc;
+    Map *m=v->host.allocate(v->host.context,sizeof(*m));
+    if(!m)return IFS_FS_NO_MEMORY;
+    for(unsigned i=0;i<plan->count&&!rc;i++){
+        Move *e=&plan->item[i];uint8_t raw[OSYS];Node f;
+        if((rc=inode(v,e->id,&f,raw))||(rc=build_map(v,&f,m)))break;
+        uint64_t blocks=(e->size+OB-1)/OB;
+        if(f.size!=e->size||m->runs!=(unsigned)(blocks!=0)||
+           (blocks&&(m->data[0].block!=e->dest||
+                      !gap_free(v,v->bits,e->dest+blocks,e->gap))))rc=IFS_FS_CORRUPT;
+    }
+    drop(v,m);return rc;
+}
+WRAP(verify_moves,(void *h,void *token),verify_impl(h,token))
+static int execute_impl(void *handle,void *token,uint64_t *moved)
+{
+    if(!moved)return IFS_FS_INVALID;
+    *moved=0;
+    Volume *v=mounted(handle);
+    if(!v||!v->plan||v->plan->token!=(uintptr_t)token)return IFS_FS_INVALID;
+    MovePlan *plan=v->plan;
+    if(plan->done)return IFS_FS_BUSY;
+    unsigned count;int rc=clean(v,&count);if(rc)return rc;
+    plan->done=2;
+    for(unsigned i=0;i<plan->count;i++){
+        const Move *e=&plan->item[i];if(!e->move)continue;
+        uint8_t raw[OSYS];Node f;
+        if((rc=inode(v,e->id,&f,raw)))return rc;
+        if(f.size!=e->size)return IFS_FS_BUSY;
+        if((rc=replace(v,&f,0,NULL,0,e->dest)))return rc;
+        *moved+=e->size;
+    }
+    plan->done=1;
+    return verify_impl(handle,token);
+}
+WRAP(execute_moves,(void *h,void *token,uint64_t *n),execute_impl(h,token,n))
+static void release_moves(void *handle,void *token)
+{
+    if(!enter())return;
+    Volume *v=lookup(handle);
+    if(v&&v->plan&&v->plan->token==(uintptr_t)token){
+        drop(v,v->plan);v->plan=NULL;
+    }
+    (void)leave(IFS_FS_OK);
+}
 static const IfsFsDefragOpsV2 defrag={
-    .header={2,sizeof(defrag),IFS_FS_GROUP_DEFRAG,0,IFS_FS_DEFRAG_MAP|IFS_FS_DEFRAG_RECOVER},.map=extent_page,.recover=recover};
+    .header={2,sizeof(defrag),IFS_FS_GROUP_DEFRAG,0,IFS_FS_DEFRAG_ALL},
+    .map=extent_page,.recover=recover,.plan=plan_moves,.execute=execute_moves,
+    .verify=verify_moves,.release_plan=release_moves};
