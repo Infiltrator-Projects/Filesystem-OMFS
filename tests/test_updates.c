@@ -42,6 +42,10 @@ int main(int argc,char **argv)
             .maximum_transfer_bytes=sector,.read_at=rd,.write_at=wr,.flush=sync_disk,.allocate=take,.release=give};
         IfsFsVolumeInfoV2 info={.structure_bytes=sizeof(info)};
         assert(v->format(&h,1,"OMFS-Test",0)==0);
+        unsigned sys=sector==B?4096u:2048u;
+        assert(!image[284]&&!image[285]&&image[286]==sys/256&&!image[287]);
+        assert(!memcmp(image+B,image+2*B,sys));
+        assert(!memcmp(image+3*B,image+4*B,sys));
         void *s=NULL,*other=NULL;
         assert(c->mount(&h,&s,&info)==0);
         assert(c->mount(&h,&other,&info)==IFS_FS_BUSY&&!other);
@@ -75,8 +79,21 @@ int main(int argc,char **argv)
             assert(!d->map(s,"/a",0,ext,4,&n)&&n==1&&ext[0].length==sizeof(in));
             assert(c->unmount(s)==0&&!objects);
         }
+        /* Preserve system block size, bucket placement and mirrored
+         * records when reopened on the other supported device geometry. */
+        memcpy(image,snapshot,BYTES);
+        const unsigned original=sector;
+        sector=original==B?512u:B;
+        h.logical_sector_bytes=h.physical_sector_bytes=h.maximum_transfer_bytes=sector;
+        assert(!c->mount(&h,&s,&info));
+        assert(!c->rename(s,"/a","/migrated-file"));
+        assert(!c->unmount(s)&&!objects);
+        h.logical_sector_bytes=h.physical_sector_bytes=h.maximum_transfer_bytes=sector=original;
+        assert(!c->mount(&h,&s,&info));
+        assert(!c->read(s,"/migrated-file",0,out,sizeof out)&&!memcmp(in,out,sizeof in));
+        assert(!c->unmount(s)&&!objects);
         /* Corrupt a mirror, then add an allocation with no owner. */
-        memcpy(image,snapshot,BYTES);image[B*4+100]^=1;
+        memcpy(image,snapshot,BYTES);image[B*4+sys-1]^=1;
         unsigned prior=writes;
         assert(c->mount(&h,&s,&info)!=0&&!s&&!objects&&prior==writes);
         memcpy(image,snapshot,BYTES);image[B*5+32]|=1;

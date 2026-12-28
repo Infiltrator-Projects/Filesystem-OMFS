@@ -1,17 +1,19 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Native two-copy OMFS profile. All addresses are partition-relative. */
-enum { OB=4096, OSYS=2048, OD=3, OMAP=5, OMAX=4096,
-       ORUNS=(OSYS-EXT_START-16)/16-1, OBUCKETS=(OSYS-DIR_START)/8 };
+enum { OB=4096, OD=3, OMAP=5, OMAX=4096 };
+/* System records occupy the leading bytes of each mirrored data block.
+ * Use the on-disk size, including after moving between host devices. */
+static unsigned buckets(const Volume *v){return (v->sys-DIR_START)/8;}
 #define OMIN (UINT64_C(8)<<20)
 #define OLIMIT (UINT64_C(64)<<30)
 static void put32(uint8_t *p,uint32_t x)
 {for(unsigned i=0;i<4;i++)p[3-i]=(uint8_t)(x>>(8*i));}
 static void put64(uint8_t *p,uint64_t x)
 {put32(p,(uint32_t)(x>>32));put32(p+4,(uint32_t)x);}
-static void seal(uint8_t *p,uint64_t id,uint8_t type)
+static void seal(const Volume *v,uint8_t *p,uint64_t id,uint8_t type)
 {
-    put64(p,id);put32(p+8,OSYS-HEADER);
-    uint16_t crc=crc16(p+HEADER,OSYS-HEADER);
+    put64(p,id);put32(p+8,v->sys-HEADER);
+    uint16_t crc=crc16(p+HEADER,v->sys-HEADER);
     p[12]=(uint8_t)(crc>>8);p[13]=(uint8_t)crc;
     p[16]=1;p[17]=type;p[18]=0xd2;p[19]=0;
     for(unsigned i=0;i<19;i++)p[19]^=p[i];
@@ -68,6 +70,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     Volume v={0};
     copy(&v.host,h,h->structure_bytes<sizeof(v.host)?h->structure_bytes:sizeof(v.host));
     v.blocks=h->volume_bytes/OB;
+    v.sys=h->logical_sector_bytes>2048u?OB:2048u;
     const uint64_t maps=(v.blocks+OB*8-1)/(OB*8),first=OMAP+maps;
     if(cancel(&v))return IFS_FS_BUSY;
     uint8_t raw[OB]={0};
@@ -75,12 +78,12 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     if(rc||(rc=durable(&v)))return rc;
     put64(raw+32,v.blocks);put64(raw+40,OD);put64(raw+48,OMAP);
     put32(raw+56,OB);put32(raw+60,1);put64(raw+64,2);copy(raw+72,name,n);
-    seal(raw,1,'s');
+    seal(&v,raw,1,'s');
     for(unsigned i=1;i<3;i++)if((rc=store_bytes(&v,i*OB,raw,OB)))return rc;
     zero(raw,OB);put64(raw+24,NONE);put64(raw+32,NONE);
-    raw[83]='D';put32(raw+84,1);put64(raw+408,OSYS);
-    for(unsigned i=DIR_START;i<OSYS;i++)raw[i]=255;
-    seal(raw,OD,'e');
+    raw[83]='D';put32(raw+84,1);put64(raw+408,v.sys);
+    for(unsigned i=DIR_START;i<v.sys;i++)raw[i]=255;
+    seal(&v,raw,OD,'e');
     for(unsigned i=OD;i<OMAP;i++)if((rc=store_bytes(&v,i*OB,raw,OB)))return rc;
     for(uint64_t i=0;i<maps;i++){
         zero(raw,OB);
@@ -93,7 +96,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     }
     if((rc=durable(&v)))return rc;
     zero(raw,OB);copy(raw,name,n);put64(raw+256,1);put64(raw+264,v.blocks);
-    put32(raw+272,0xc2993d87u);put32(raw+276,OB);put32(raw+280,2);put32(raw+284,OSYS);
+    put32(raw+272,0xc2993d87u);put32(raw+276,OB);put32(raw+280,2);put32(raw+284,v.sys);
     if((rc=store_bytes(&v,0,raw,OB))||(rc=durable(&v)))return rc;
     Volume fresh={0};rc=open_volume(h,&fresh);
     if(!rc)rc=load_bitmap(&fresh);
@@ -135,7 +138,7 @@ static int extent_page(void *handle,const char *path,uint64_t first,IfsFsExtentV
 static uint32_t mapsize(const Volume *v){return (uint32_t)((v->blocks+7)/8);}
 static uint64_t firstdata(const Volume *v){return OMAP+v->bitmap_blocks;}
 static void drop(const Volume *v,void *p){if(p)v->host.release(v->host.context,p);}
-static unsigned bucket(const char *s,unsigned n)
+static unsigned bucket(const Volume *v,const char *s,unsigned n)
 {
     uint32_t result=0;
     for(unsigned j=0;j<n;j++){
@@ -143,7 +146,7 @@ static unsigned bucket(const char *s,unsigned n)
         if(b>='A'&&b<='Z')b+='a'-'A';
         result^=b<<(j%24);
     }
-    return result%OBUCKETS;
+    return result%buckets(v);
 }
 static int normal_name(const char *s,unsigned n)
 {
@@ -164,10 +167,10 @@ static int candidate(const Volume *v,uint64_t b,uint8_t *raw,Node *node,uint64_t
 {
     int rc=inode(v,b,node,raw);
     if(rc)return rc;
-    uint8_t other[OSYS];
-    rc=read_bytes(v,(b+1-v->mirror)*OB,other,OSYS);
+    uint8_t other[MAX_SYS];
+    rc=read_bytes(v,(b+1-v->mirror)*OB,other,v->sys);
     if(rc)return rc;
-    if(!same((const char *)raw,(const char *)other,OSYS)){
+    if(!same((const char *)raw,(const char *)other,v->sys)){
         if(*different&&*different!=b)return IFS_FS_CORRUPT;
         if(!same((const char *)raw,(const char *)other,12)||
            !same((const char *)raw+14,(const char *)other+14,5)||
@@ -178,7 +181,7 @@ static int candidate(const Volume *v,uint64_t b,uint8_t *raw,Node *node,uint64_t
 }
 static int census(const Volume *v,uint8_t *owned,Map *m,uint64_t *different,unsigned *files)
 {
-    uint8_t dir[OSYS],raw[OSYS];Node root;
+    uint8_t dir[MAX_SYS],raw[MAX_SYS];Node root;
     int rc=candidate(v,OD,dir,&root,different);
     if(rc)return rc;
     if(root.parent!=NONE||root.sibling!=NONE||root.type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_UNSUPPORTED;
@@ -186,14 +189,14 @@ static int census(const Volume *v,uint8_t *owned,Map *m,uint64_t *different,unsi
     for(uint64_t i=0;i<firstdata(v);i++)setbit(owned,i,1);
     for(uint64_t i=v->blocks;i<(uint64_t)mapsize(v)*8;i++)setbit(owned,i,1);
     *files=0;
-    for(unsigned k=0;k<OBUCKETS;k++){
+    for(unsigned k=0;k<buckets(v);k++){
         uint64_t id=be64(dir+DIR_START+8*k);
         while(id!=NONE){
             if(++*files>OMAX)return IFS_FS_UNSUPPORTED;
             Node f;
             if((rc=claim(v,owned,id,2))||(rc=candidate(v,id,raw,&f,different)))return rc;
             if(f.type!=IFS_FS_ENTRY_FILE||f.parent!=OD||!normal_name(f.name,f.n)||
-               bucket(f.name,f.n)!=k||be64(raw+EXT_START)!=NONE)return IFS_FS_UNSUPPORTED;
+               bucket(v,f.name,f.n)!=k||be64(raw+EXT_START)!=NONE)return IFS_FS_UNSUPPORTED;
             if((rc=build_map(v,&f,m)))return rc;
             uint64_t amount=0;
             for(unsigned j=0;j<m->runs;j++){
@@ -210,17 +213,17 @@ static int census(const Volume *v,uint8_t *owned,Map *m,uint64_t *different,unsi
 static int inspect_copies(Volume *v,uint64_t *different,unsigned *choice,unsigned *count)
 {
     *different=0;*choice=0;
-    if(v->block!=OB||v->sys!=OSYS||v->root!=OD||v->bitmap!=OMAP||v->system!=1||
+    if(v->block!=OB||(v->sys!=2048u&&v->sys!=OB)||v->root!=OD||v->bitmap!=OMAP||v->system!=1||
        v->mirrors!=2||v->host.volume_bytes!=v->blocks*OB||
        v->host.volume_bytes<OMIN||v->host.volume_bytes>OLIMIT||
        v->host.logical_sector_bytes>OB)return IFS_FS_UNSUPPORTED;
-    uint8_t head[OSYS],dupe[OSYS];
+    uint8_t head[MAX_SYS],dupe[MAX_SYS];
     int rc=record(v,1,'s',head);
-    if(rc||(rc=read_bytes(v,2*OB,dupe,OSYS)))return rc;
-    if(be32(head+60)!=1||be32(head+8)!=OSYS-HEADER||
-       !same((const char *)head,(const char *)dupe,OSYS))return IFS_FS_UNSUPPORTED;
+    if(rc||(rc=read_bytes(v,2*OB,dupe,v->sys)))return rc;
+    if(be32(head+60)!=1||be32(head+8)!=v->sys-HEADER||
+       !same((const char *)head,(const char *)dupe,v->sys))return IFS_FS_UNSUPPORTED;
     for(uint32_t at=0;at<mapsize(v);){
-        unsigned n=mapsize(v)-at;if(n>OSYS)n=OSYS;
+        unsigned n=mapsize(v)-at;if(n>v->sys)n=v->sys;
         if((rc=read_bytes(v,OMAP*OB+at,head,n)))return rc;
         if(!same((const char *)head,(const char *)v->bits+at,n))return IFS_FS_CORRUPT;
         at+=n;
@@ -290,10 +293,10 @@ static int recover_impl(void *handle,uint32_t flags,uint64_t *repaired)
     if((rc=inspect_copies(v,&id,&choice,&files)))return rc;
     if(id!=v->pending||choice!=v->choice)return IFS_FS_BUSY;
     if(!id)return IFS_FS_OK;
-    uint8_t raw[OSYS];
-    if((rc=read_bytes(v,(id+choice)*OB,raw,OSYS)))return rc;
+    uint8_t raw[MAX_SYS];
+    if((rc=read_bytes(v,(id+choice)*OB,raw,v->sys)))return rc;
     v->fault=1;
-    if((rc=store_bytes(v,(id+1-choice)*OB,raw,OSYS))||(rc=durable(v))||
+    if((rc=store_bytes(v,(id+1-choice)*OB,raw,v->sys))||(rc=durable(v))||
        (rc=clean(v,&files)))return rc;
     v->pending=0;v->fault=0;v->choice=0;*repaired=1;
     return IFS_FS_OK;
@@ -304,13 +307,13 @@ WRAP(recover,(void *h,uint32_t flags,uint64_t *n),recover_impl(h,flags,n))
  * Torn bitmap I/O or two inconsistent records must fail closed. */
 static int publish(Volume *v,uint64_t id,uint8_t *next,uint8_t *bits)
 {
-    seal(next,id,'e');
+    seal(v,next,id,'e');
     int rc=durable(v);
     if(rc)return rc;
     v->fault=1;
-    if((rc=store_bytes(v,(id+1)*OB,next,OSYS))||(rc=durable(v)))return rc;
+    if((rc=store_bytes(v,(id+1)*OB,next,v->sys))||(rc=durable(v)))return rc;
     if((rc=store_bytes(v,OMAP*OB,bits,mapsize(v)))||(rc=durable(v)))return rc;
-    if((rc=store_bytes(v,id*OB,next,OSYS))||(rc=durable(v)))return rc;
+    if((rc=store_bytes(v,id*OB,next,v->sys))||(rc=durable(v)))return rc;
     uint64_t available=0;
     for(uint64_t b=0;b<v->blocks;b++)available+=!isset(bits,b);
     v->free_blocks=available;
@@ -347,30 +350,30 @@ static int create_impl(void *h,const char *path,uint32_t type)
     if((rc=clean(v,&count)))return rc;
     if(count==OMAX)return IFS_FS_NO_SPACE;
     uint64_t id=space(v,v->bits,2);if(id==NONE)return IFS_FS_NO_SPACE;
-    uint8_t root[OSYS],file[OSYS]={0};
+    uint8_t root[MAX_SYS],file[MAX_SYS]={0};
     if((rc=record(v,OD,'e',root)))return rc;
-    unsigned slot=DIR_START+8*bucket(path+1,n);
+    unsigned slot=DIR_START+8*bucket(v,path+1,n);
     put64(file+24,OD);put64(file+32,be64(root+slot));
     if(v->host.realtime_ns)put64(file+40,v->host.realtime_ns(v->host.context)/1000000);
     file[83]='F';put32(file+84,1);copy(file+152,path+1,n);
     put64(file+EXT_START,NONE);put32(file+EXT_START+8,1);put32(file+EXT_START+12,0x22);
     put64(file+EXT_START+16,NONE);put64(file+EXT_START+24,NONE);
-    seal(file,id,'e');
+    seal(v,file,id,'e');
     uint8_t *bits=copy_map(v);if(!bits)return IFS_FS_NO_MEMORY;
     setbit(bits,id,1);setbit(bits,id+1,1);put64(root+slot,id);
-    rc=store_bytes(v,id*OB,file,OSYS);
-    if(!rc)rc=store_bytes(v,(id+1)*OB,file,OSYS);
+    rc=store_bytes(v,id*OB,file,v->sys);
+    if(!rc)rc=store_bytes(v,(id+1)*OB,file,v->sys);
     if(!rc)rc=publish(v,OD,root,bits);
     drop(v,bits);return rc;
 }
 WRAP(create_file,(void *h,const char *path,uint32_t type),create_impl(h,path,type))
-static int append_run(uint8_t *raw,uint64_t physical,uint64_t n,unsigned *count)
+static int append_run(const Volume *v,uint8_t *raw,uint64_t physical,uint64_t n,unsigned *count)
 {
     uint8_t *at=raw+EXT_START+16+16*(*count);
     if(*count&&be64(at-16)+be64(at-8)==physical){
         put64(at-8,be64(at-8)+n);return IFS_FS_OK;
     }
-    if(*count>=ORUNS)return IFS_FS_NO_SPACE;
+    if(*count>=(v->sys-EXT_START-16)/16-1)return IFS_FS_NO_SPACE;
     put64(at,physical);put64(at+8,n);++*count;
     return IFS_FS_OK;
 }
@@ -384,7 +387,7 @@ static void finish_table(uint8_t *raw,unsigned count,uint64_t size)
 static int change_blocks(Volume *v,const Node *f,uint64_t at,const uint8_t *src,
                          uint32_t n,uint64_t target,Map *old,uint8_t *bits)
 {
-    uint8_t raw[OSYS],data[OB];
+    uint8_t raw[MAX_SYS],data[OB];
     int rc=record(v,f->block,'e',raw);
     if(rc||(rc=build_map(v,f,old)))return rc;
     if(old->ntables!=1)return IFS_FS_UNSUPPORTED;
@@ -395,7 +398,7 @@ static int change_blocks(Volume *v,const Node *f,uint64_t at,const uint8_t *src,
     if(move&&(!span(v,target,blocks)||target<firstdata(v)))return IFS_FS_INVALID;
     uint64_t offset=0,freepos=firstdata(v);
     unsigned run=0,count=0;
-    zero(raw+EXT_START,OSYS-EXT_START);
+    zero(raw+EXT_START,v->sys-EXT_START);
     for(uint64_t i=0;i<blocks;i++){
         if(cancel(v))return IFS_FS_BUSY;
         uint64_t pos=i*OB,physical=NONE;
@@ -423,7 +426,7 @@ static int change_blocks(Volume *v,const Node *f,uint64_t at,const uint8_t *src,
             rc=store_bytes(v,physical*OB,data,OB);
             if(rc)return rc;
         }
-        if((rc=append_run(raw,physical,1,&count)))return rc;
+        if((rc=append_run(v,raw,physical,1,&count)))return rc;
     }
     for(;run<old->runs;run++,offset=0)
         for(uint64_t j=offset;j<old->data[run].count;j++)setbit(bits,old->data[run].block+j,0);
@@ -461,9 +464,9 @@ static int stage_node(Volume *v,uint8_t *bits,uint8_t *raw,uint64_t old,
     while(*cursor+1<v->blocks&&(isset(v->bits,*cursor)||isset(v->bits,*cursor+1)))++*cursor;
     if(*cursor+1>=v->blocks)return IFS_FS_NO_SPACE;
     uint64_t id=*cursor;*cursor+=2;
-    put64(raw+32,*head);seal(raw,id,'e');
-    int rc=store_bytes(v,id*OB,raw,OSYS);
-    if(!rc)rc=store_bytes(v,(id+1)*OB,raw,OSYS);
+    put64(raw+32,*head);seal(v,raw,id,'e');
+    int rc=store_bytes(v,id*OB,raw,v->sys);
+    if(!rc)rc=store_bytes(v,(id+1)*OB,raw,v->sys);
     if(rc)return rc;
     setbit(bits,old,0);setbit(bits,old+1,0);
     setbit(bits,id,1);setbit(bits,id+1,1);*head=id;
@@ -472,9 +475,9 @@ static int stage_node(Volume *v,uint8_t *bits,uint8_t *raw,uint64_t old,
 static int edit_bucket(Volume *v,const Node *f,const char *to,unsigned n,uint8_t *bits,
                        uint64_t *prefix,unsigned files)
 {
-    uint8_t root[OSYS],raw[OSYS];
+    uint8_t root[MAX_SYS],raw[MAX_SYS];
     int rc=record(v,OD,'e',root);if(rc)return rc;
-    unsigned slot=DIR_START+8*bucket(f->name,f->n),count=0;
+    unsigned slot=DIR_START+8*bucket(v,f->name,f->n),count=0;
     uint64_t head=be64(root+slot),cursor=firstdata(v);
     while(head!=f->block){
         if(head==NONE||count>=files)return IFS_FS_CORRUPT;
@@ -489,7 +492,7 @@ static int edit_bucket(Volume *v,const Node *f,const char *to,unsigned n,uint8_t
     }
     put64(root+slot,head);
     if(to){
-        slot=DIR_START+8*bucket(to+1,n);head=be64(root+slot);
+        slot=DIR_START+8*bucket(v,to+1,n);head=be64(root+slot);
         if((rc=record(v,f->block,'e',raw)))return rc;
         zero(raw+152,MAX_NAME);copy(raw+152,to+1,n);
         if((rc=stage_node(v,bits,raw,f->block,&head,&cursor)))return rc;
@@ -543,7 +546,7 @@ static int gap_free(const Volume *v,const uint8_t *map,uint64_t at,uint64_t n)
 }
 static int schedule(Volume *v,MovePlan *plan,uint8_t *busy,Map *m,unsigned policy,const char *path)
 {
-    uint8_t raw[OSYS];
+    uint8_t raw[MAX_SYS];
     for(unsigned i=0;i<plan->count;i++){
         Node f;int rc;
         if(path[1])rc=resolve(v,path,&f);
@@ -615,7 +618,7 @@ static int verify_impl(void *handle,void *token)
     Map *m=v->host.allocate(v->host.context,sizeof(*m));
     if(!m)return IFS_FS_NO_MEMORY;
     for(unsigned i=0;i<plan->count&&!rc;i++){
-        Move *e=&plan->item[i];uint8_t raw[OSYS];Node f;
+        Move *e=&plan->item[i];uint8_t raw[MAX_SYS];Node f;
         if((rc=inode(v,e->id,&f,raw))||(rc=build_map(v,&f,m)))break;
         uint64_t blocks=(e->size+OB-1)/OB;
         if(f.size!=e->size||m->runs!=(unsigned)(blocks!=0)||
@@ -637,7 +640,7 @@ static int execute_impl(void *handle,void *token,uint64_t *moved)
     plan->done=2;
     for(unsigned i=0;i<plan->count;i++){
         const Move *e=&plan->item[i];if(!e->move)continue;
-        uint8_t raw[OSYS];Node f;
+        uint8_t raw[MAX_SYS];Node f;
         if((rc=inode(v,e->id,&f,raw)))return rc;
         if(f.size!=e->size)return IFS_FS_BUSY;
         if((rc=replace(v,&f,0,NULL,0,e->dest)))return rc;

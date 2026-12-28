@@ -103,6 +103,7 @@ jobs:
           deb="infiltrator-filesystem-omfs_${version}_amd64.deb"
           pdf="System/Resources/Documentation/Filesystem-OMFS.pdf"
           so="System/Filesystems/OMFS.so"
+          make build/test_updates build/test_lifecycle
           for package in "dist/$deb" "$work/native/$deb"; do
             test "$(dpkg-deb -f "$package" Package)" = 'infiltrator-filesystem-omfs'
             test "$(dpkg-deb -f "$package" Version)" = "$version"
@@ -112,6 +113,11 @@ jobs:
             test "$actual" = "$expected"
             dpkg-deb -x "$package" "$work/extract"
             cmp "docs/OMFS.pdf" "$work/extract/$pdf"
+            sha256sum "$work/extract/$so"
+            build/test_updates "$work/extract/$so"
+            for sector in 512 4096; do
+              build/test_lifecycle "$work/extract/$so" omfs "$sector"
+            done
             test "$(nm -D --defined-only "$work/extract/$so" | awk '{print $3}')" = infiltrator_filesystem_api_v2
           done
           package_root="$work/test-root"
@@ -129,4 +135,4 @@ jobs:
           test ! -e "$package_root/$pdf"
           test ! -e "$package_root/$so"
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
-          gh release create "v$version" --target "$GITHUB_SHA" --title "OMFS v$version" --notes "Read-only Common V2 provider and reference PDF; exact-revision development and native build tests passed. Physical boot and unadvertised operations are not qualified." "dist/$deb" "$run"
+          gh release create "v$version" --target "$GITHUB_SHA" --title "OMFS v$version" --notes "OMFS Common V2 with 2 KiB and 4 KiB mirrored system records. Both package builds exercise offline file updates, recovery and cross-sector remounts. Physical appliance qualification remains open." "dist/$deb" "$run"

@@ -97,11 +97,11 @@ static int record(const Volume *v,uint64_t b,uint8_t kind,uint8_t *raw)
     if(x!=raw[19]||crc16(raw+HEADER,body)!=be16(raw+12))
         return IFS_FS_CORRUPT;
     if(v->bits&&(v->host.capabilities&IFS_FS_HOST_READ_ONLY)&&kind=='e'&&
-       v->mirrors==2&&v->block==4096&&v->sys==2048&&v->root==3&&v->bitmap==5){
-        uint8_t second[2048];
-        rc=read_bytes(v,(b+1)*v->block,second,sizeof(second));
+       v->mirrors==2&&v->block==4096&&(v->sys==2048||v->sys==4096)&&v->root==3&&v->bitmap==5){
+        uint8_t second[MAX_SYS];
+        rc=read_bytes(v,(b+1)*v->block,second,v->sys);
         if(rc)return rc;
-        if(!same((const char *)raw,(const char *)second,sizeof(second)))return IFS_FS_CORRUPT;
+        if(!same((const char *)raw,(const char *)second,v->sys))return IFS_FS_CORRUPT;
     }
     return IFS_FS_OK;
 }
