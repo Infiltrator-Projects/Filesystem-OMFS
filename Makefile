@@ -24,7 +24,12 @@ build/test_omfs: tests/test_omfs.c Libraries/tests/filesystem_allocation_pages.h
 build/test_updates: tests/test_updates.c Makefile
 	mkdir -p build
 	$(CC) $(BASE) $(CFLAGS) -o $@ $< -ldl
-check: all build/test_omfs build/test_updates
+build/test_lifecycle: tests/test_lifecycle.c Makefile
+	mkdir -p build
+	$(CC) $(BASE) $(CFLAGS) -o $@ $< -ldl
+check: all build/test_omfs build/test_updates build/test_lifecycle
+	build/test_lifecycle ./build/OMFS.so omfs 512
+	build/test_lifecycle ./build/OMFS.so omfs 4096
 	build/test_omfs ./build/OMFS.so
 	build/test_updates ./build/OMFS.so
 clean:

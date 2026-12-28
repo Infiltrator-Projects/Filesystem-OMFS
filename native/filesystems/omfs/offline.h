@@ -389,7 +389,7 @@ static int change_blocks(Volume *v,const Node *f,uint64_t at,const uint8_t *src,
     if(rc||(rc=build_map(v,f,old)))return rc;
     if(old->ntables!=1)return IFS_FS_UNSUPPORTED;
     const int move=target!=NONE;
-    const uint64_t end=at+n,size=end>f->size?end:f->size;
+    const uint64_t end=at+n,size=!move&&!n?at:(end>f->size?end:f->size);
     const uint64_t blocks=(size+OB-1)/OB,original=(f->size+OB-1)/OB;
     if(blocks>v->blocks)return IFS_FS_NO_SPACE;
     if(move&&(!span(v,target,blocks)||target<firstdata(v)))return IFS_FS_INVALID;
@@ -415,7 +415,7 @@ static int change_blocks(Volume *v,const Node *f,uint64_t at,const uint8_t *src,
                 if(pos+OB>f->size)zero(data+(f->size-pos),OB-(size_t)(f->size-pos));
                 setbit(bits,physical,0);
             }else zero(data,OB);
-            if(!move&&pos<end&&pos+OB>at){
+            if(n&&!move&&pos<end&&pos+OB>at){
                 uint64_t lo=pos>at?pos:at,hi=pos+OB<end?pos+OB:end;
                 copy(data+(lo-pos),src+(lo-at),(size_t)(hi-lo));
             }
@@ -425,6 +425,8 @@ static int change_blocks(Volume *v,const Node *f,uint64_t at,const uint8_t *src,
         }
         if((rc=append_run(raw,physical,1,&count)))return rc;
     }
+    for(;run<old->runs;run++,offset=0)
+        for(uint64_t j=offset;j<old->data[run].count;j++)setbit(bits,old->data[run].block+j,0);
     finish_table(raw,count,size);
     return publish(v,f->block,raw,bits);
 }
@@ -450,6 +452,86 @@ static int write_impl(void *handle,const char *path,uint64_t at,const void *src,
     return replace(v,&f,at,src,n,NONE);
 }
 WRAP(write_file,(void *h,const char *path,uint64_t at,const void *data,uint32_t n),write_impl(h,path,at,data,n))
+
+/* Copy the bucket prefix before switching a single mirrored root record.
+ * A reader can therefore follow either complete chain until bitmap publication. */
+static int stage_node(Volume *v,uint8_t *bits,uint8_t *raw,uint64_t old,
+                      uint64_t *head,uint64_t *cursor)
+{
+    while(*cursor+1<v->blocks&&(isset(v->bits,*cursor)||isset(v->bits,*cursor+1)))++*cursor;
+    if(*cursor+1>=v->blocks)return IFS_FS_NO_SPACE;
+    uint64_t id=*cursor;*cursor+=2;
+    put64(raw+32,*head);seal(raw,id,'e');
+    int rc=store_bytes(v,id*OB,raw,OSYS);
+    if(!rc)rc=store_bytes(v,(id+1)*OB,raw,OSYS);
+    if(rc)return rc;
+    setbit(bits,old,0);setbit(bits,old+1,0);
+    setbit(bits,id,1);setbit(bits,id+1,1);*head=id;
+    return IFS_FS_OK;
+}
+static int edit_bucket(Volume *v,const Node *f,const char *to,unsigned n,uint8_t *bits,
+                       uint64_t *prefix,unsigned files)
+{
+    uint8_t root[OSYS],raw[OSYS];
+    int rc=record(v,OD,'e',root);if(rc)return rc;
+    unsigned slot=DIR_START+8*bucket(f->name,f->n),count=0;
+    uint64_t head=be64(root+slot),cursor=firstdata(v);
+    while(head!=f->block){
+        if(head==NONE||count>=files)return IFS_FS_CORRUPT;
+        prefix[count++]=head;
+        if((rc=record(v,head,'e',raw)))return rc;
+        head=be64(raw+32);
+    }
+    head=f->sibling;
+    while(count){
+        uint64_t id=prefix[--count];
+        if((rc=record(v,id,'e',raw))||(rc=stage_node(v,bits,raw,id,&head,&cursor)))return rc;
+    }
+    put64(root+slot,head);
+    if(to){
+        slot=DIR_START+8*bucket(to+1,n);head=be64(root+slot);
+        if((rc=record(v,f->block,'e',raw)))return rc;
+        zero(raw+152,MAX_NAME);copy(raw+152,to+1,n);
+        if((rc=stage_node(v,bits,raw,f->block,&head,&cursor)))return rc;
+        put64(root+slot,head);
+    }else{
+        Map *map=v->host.allocate(v->host.context,sizeof(*map));
+        if(!map)return IFS_FS_NO_MEMORY;
+        rc=build_map(v,f,map);
+        if(!rc)for(unsigned j=0;j<map->runs;j++)
+            for(uint64_t i=0;i<map->data[j].count;i++)setbit(bits,map->data[j].block+i,0);
+        drop(v,map);if(rc)return rc;
+        setbit(bits,f->block,0);setbit(bits,f->block+1,0);
+    }
+    return publish(v,OD,root,bits);
+}
+static int edit_file(void *handle,const char *path,const char *to,uint64_t size,unsigned op)
+{
+    Volume *v=mounted(handle);int rc=writer(v);if(rc)return rc;
+    if(!path||*path!='/')return IFS_FS_INVALID;
+    Node f;rc=resolve(v,path,&f);if(rc)return rc;
+    if(f.type!=IFS_FS_ENTRY_FILE||f.parent!=OD)return IFS_FS_INVALID;
+    unsigned files,n=0;if((rc=clean(v,&files)))return rc;
+    if(op==IFS_FS_CORE_TRUNCATE){
+        if(size>v->host.volume_bytes)return IFS_FS_NO_SPACE;
+        return size==f.size?IFS_FS_OK:replace(v,&f,size,NULL,0,NONE);
+    }
+    if(op==IFS_FS_CORE_RENAME){
+        if(!to||*to!='/')return IFS_FS_INVALID;
+        n=bounded_name((const uint8_t*)to+1);
+        if(!normal_name(to+1,n))return IFS_FS_INVALID;
+        Node other;rc=resolve(v,to,&other);
+        if(!rc)return other.block==f.block?IFS_FS_OK:IFS_FS_EXISTS;
+        if(rc!=IFS_FS_NOT_FOUND)return rc;
+    }
+    uint8_t *bits=copy_map(v);
+    uint64_t *prefix=v->host.allocate(v->host.context,files*sizeof(*prefix));
+    rc=bits&&prefix?edit_bucket(v,&f,to,n,bits,prefix,files):IFS_FS_NO_MEMORY;
+    drop(v,prefix);drop(v,bits);return rc;
+}
+WRAP(remove_file,(void*h,const char*p),edit_file(h,p,NULL,0,IFS_FS_CORE_REMOVE))
+WRAP(rename_file,(void*h,const char*p,const char*q),edit_file(h,p,q,0,IFS_FS_CORE_RENAME))
+WRAP(truncate_file,(void*h,const char*p,uint64_t n),edit_file(h,p,NULL,n,IFS_FS_CORE_TRUNCATE))
 
 typedef struct {uint64_t id,size,dest,gap;unsigned move;} Move;
 typedef struct MovePlan {uintptr_t token;unsigned count,done;Move item[];} MovePlan;
