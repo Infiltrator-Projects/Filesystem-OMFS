@@ -5,7 +5,7 @@
  * implementation by Bob Copeland). This implementation uses only Common
  * V2 byte I/O and never calls Linux VFS or a system filesystem driver.
  */
-#include <infiltratr/filesystem_partition_provider_v2.h>
+#include "filesystem_partition_provider_v2.h"
 #include <infiltratr/filesystem_module_v2.h>
 #include <infiltratr/filesystem_block_map_v2.h>
 #include <stdatomic.h>
