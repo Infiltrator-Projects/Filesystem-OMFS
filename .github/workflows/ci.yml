@@ -101,8 +101,8 @@ jobs:
           chmod +x "$run"
           "$run" --profile aggressive --system-package-mode --build-only --output "$work/native"
           deb="filesystem-omfs_${version}_amd64.deb"
-          pdf="System/Resources/Documentation/Filesystem-OMFS.pdf"
-          so="System/Filesystems/OMFS.so"
+          pdf="System/Resources/Manuals/Filesystems/OMFS.pdf"
+          so="System/Libraries/Filesystems/OMFS.so"
           make build/test_updates build/test_lifecycle
           for package in "dist/$deb" "$work/native/$deb"; do
             test "$(dpkg-deb -f "$package" Package)" = 'filesystem-omfs'
