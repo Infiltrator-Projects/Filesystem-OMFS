@@ -586,8 +586,11 @@ static int plan_impl(void *h,const char *path,uint32_t policy,void **out)
     if(!out)return IFS_FS_INVALID;
     *out=NULL;
     if(!path||*path!='/'||(policy&&policy!=10))return IFS_FS_INVALID;
-    Volume *v=mounted(h);int rc=writer(v);
-    if(rc)return rc;
+    /* Analysis computes a plan without writing. Execution requires
+     * a new plan on an exclusive writer mount. */
+    Volume *v=mounted(h);if(!v)return IFS_FS_INVALID;
+    if(v->plan||cancel(v))return IFS_FS_BUSY;
+    int rc=0;
     unsigned count;
     if((rc=clean(v,&count)))return rc;
     if(path[1])count=1;
@@ -634,6 +637,7 @@ static int execute_impl(void *handle,void *token,uint64_t *moved)
     *moved=0;
     Volume *v=mounted(handle);
     if(!v||!v->plan||v->plan->token!=(uintptr_t)token)return IFS_FS_INVALID;
+    if(!exclusive(&v->host))return IFS_FS_ACCESS;
     MovePlan *plan=v->plan;
     if(plan->done)return IFS_FS_BUSY;
     unsigned count;int rc=clean(v,&count);if(rc)return rc;
