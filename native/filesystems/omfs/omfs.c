@@ -388,14 +388,28 @@ static const IfsFsAllocationOpsV2 allocation_ops = {
     .map=allocation_map
 };
 #include "offline.h"
-static const IfsFsCoreOpsV2 core={
- .header={2,sizeof(core),IFS_FS_GROUP_CORE,0,IFS_FS_CORE_ALL},
- .probe=probe,.mount=mount,.unmount=unmount,.stat=stat_path,.directory_entry=list_path,.read=read_path,.create=create_file,.remove=remove_file,.rename=rename_file,.truncate=truncate_file,.write=write_file};
+#include "filesystem_identity_v2.h"
+
+static int identify_format_v2(const IfsFsHostRuntimeV2 *h)
+{
+    uint8_t b[4];
+    int rc = ifs_id_read(h, 272u, b, sizeof b);
+    if (rc) return rc;
+    return ifs_id_be32(b) == 0xc2993d87u ? IFS_FS_OK : IFS_FS_NOT_FOUND;
+}
+
+static const IfsFsIdentityCoreV2 core={
+    {
+        .header={2,sizeof(core),IFS_FS_GROUP_CORE,0,IFS_FS_CORE_ALL},
+        .probe=probe,.mount=mount,.unmount=unmount,.stat=stat_path,.directory_entry=list_path,.read=read_path,.create=create_file,.remove=remove_file,.rename=rename_file,.truncate=truncate_file,.write=write_file
+    },
+    IFS_FS_IDENTITY_TAG_V2, identify_format_v2
+};
 static const IfsFsVolumeOpsV2 volume={
  .header={2,sizeof(volume),IFS_FS_GROUP_VOLUME,0,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET|IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_CHECK|IFS_FS_VOLUME_SYNC},
  .query=query,.label=label,.format=format,.check=volume_check,.sync=volume_sync};
 static const IfsFsGroupHeaderV2 *group(uint32_t id,uint32_t lo,uint32_t hi)
-{if(lo>2||hi<2)return NULL;if(id==IFS_FS_GROUP_CORE)return &core.header;if(id==IFS_FS_GROUP_ALLOCATION)return &allocation_ops.header;
+{if(lo>2||hi<2)return NULL;if(id==IFS_FS_GROUP_CORE)return &core.base.header;if(id==IFS_FS_GROUP_ALLOCATION)return &allocation_ops.header;
  if(id==IFS_FS_GROUP_VOLUME)return &volume.header;
  if(id==IFS_FS_GROUP_FORMAT_PROFILE)return &format_ops.header;
  if(id==IFS_FS_GROUP_DEFRAG)return &defrag.header;
